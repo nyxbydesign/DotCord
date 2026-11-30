@@ -118,7 +118,7 @@ export function createNetwork(token: string, hosts: string[], sourceAddress: str
     if (result.channel_id !== channel) throw new Error("discord_reply_binding_mismatch");
     return snowflake.parse(result.id);
   };
-  const dispatcher = new Agent({ connect: { family: 4, rejectUnauthorized: true, localAddress: sourceAddress, timeout: 10000,
+  const dispatcher = new Agent({ localAddress: sourceAddress, connect: { family: 4, rejectUnauthorized: true, localAddress: sourceAddress, timeout: 10000,
     lookup: (hostname, _options, callback) => { void pinnedAddress(hostname).then(address => callback(null,address,4), () => callback(new Error("gateway_destination_denied"),"",4)); }
   } });
   const typing = async (channel: string): Promise<BridgeResponse> => {
