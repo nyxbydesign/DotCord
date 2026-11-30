@@ -16,6 +16,16 @@ const REFRESH_LEASE=7*DAY;
 export type Authorization = { id:string; version:number; bindingId:string; subject:string; clientId:string; scopes:OAuthScope[]; started:number; until:number|null; revoked:boolean; providerGrantId?:string };
 export type Authenticated = SenderBinding & { authority:string; grantId:string; grantVersion:number; authorizedUntil:string|null };
 export type AuthTransport=Pick<Network,"request"|"post"|"close">;
+type CallbackFailure = "oauth_callback_pending_lookup" | "oauth_callback_return_shape" | "oauth_callback_issuer"
+  | "oauth_callback_pending_missing_or_expired" | "oauth_callback_code_shape" | "oauth_callback_cookie"
+  | "oauth_callback_consume_storage" | "oauth_callback_consume_denied" | "oauth_callback_token_request"
+  | "oauth_callback_token_http_bad_request" | "oauth_callback_token_http_unauthorized" | "oauth_callback_token_http_forbidden"
+  | "oauth_callback_token_http_client_error" | "oauth_callback_token_http_server_error" | "oauth_callback_token_http_unexpected"
+  | "oauth_callback_token_error_invalid_client" | "oauth_callback_token_error_invalid_grant" | "oauth_callback_token_error_invalid_request"
+  | "oauth_callback_token_error_unauthorized_client" | "oauth_callback_token_error_unsupported_grant_type" | "oauth_callback_token_error_unknown"
+  | "oauth_callback_token_json" | "oauth_callback_token_shape" | "oauth_callback_identity_request"
+  | "oauth_callback_identity_http" | "oauth_callback_identity_json" | "oauth_callback_owner_check"
+  | "oauth_callback_finish_store" | "oauth_callback_finish_redirect";
 export class OAuthError extends Error {constructor(readonly status:number,readonly code:string,readonly scope?:string){super(code);}}
 export const issuerFor=(config:Config)=>new URL("oauth",config.publicOrigin!).href;
 export const resourceFor=(config:Config)=>new URL("mcp",config.publicOrigin!).href;
@@ -170,6 +180,7 @@ export async function createOAuth(config:Config,log:(code:string)=>void=()=>{},i
     // Trust the configured issuer, never caller-supplied forwarding headers or Host values.
     req.headers["x-forwarded-proto"]="https";req.headers["x-forwarded-host"]=new URL(origin).host;req.headers.host=new URL(origin).host;
     delete req.headers.forwarded;delete req.headers["x-forwarded-port"];delete req.headers["x-forwarded-prefix"];
+    let callbackFailure:CallbackFailure|undefined,callbackTokenError:CallbackFailure|undefined;
     try {
       const finish=/^\/oauth\/interaction\/([A-Za-z0-9_-]{1,200})\/login$/.exec(url.pathname);
       if(finish && req.method==="GET") {
@@ -217,22 +228,63 @@ export async function createOAuth(config:Config,log:(code:string)=>void=()=>{},i
         throw new OAuthError(400,"invalid_interaction");
       }
       if(url.pathname==="/oauth/login/discord/callback") {
+        callbackFailure="oauth_callback_pending_lookup";
         const state=url.searchParams.get("state")??"",code=url.searchParams.get("code")??"",pending=store.get("login",state);
-        if(req.method!=="GET" || url.searchParams.getAll("state").length!==1 || url.searchParams.getAll("code").length!==1 || url.searchParams.get("iss")!=="https://discord.com"
-          || !pending || !/^[A-Za-z0-9_-]{1,4096}$/.test(code) || !cookieMatch(req,"__Host-dotcord-login",state) || !store.consume("login",state))throw new OAuthError(400,"invalid_login_return");
+        callbackFailure="oauth_callback_return_shape";
+        if(req.method!=="GET" || url.searchParams.getAll("state").length!==1 || url.searchParams.getAll("code").length!==1)throw new OAuthError(400,"invalid_login_return");
+        callbackFailure="oauth_callback_issuer";
+        if(url.searchParams.get("iss")!=="https://discord.com")throw new OAuthError(400,"invalid_login_return");
+        callbackFailure="oauth_callback_pending_missing_or_expired";
+        if(!pending)throw new OAuthError(400,"invalid_login_return");
+        callbackFailure="oauth_callback_code_shape";
+        if(!/^[A-Za-z0-9_-]{1,4096}$/.test(code))throw new OAuthError(400,"invalid_login_return");
+        callbackFailure="oauth_callback_cookie";
+        if(!cookieMatch(req,"__Host-dotcord-login",state))throw new OAuthError(400,"invalid_login_return");
+        callbackFailure="oauth_callback_consume_storage";
+        const consumed=store.consume("login",state);
+        callbackFailure="oauth_callback_consume_denied";
+        if(!consumed)throw new OAuthError(400,"invalid_login_return");
+        callbackFailure="oauth_callback_token_request";
         const body=new URLSearchParams({grant_type:"authorization_code",code,redirect_uri:issuer+"/login/discord/callback",code_verifier:String(pending.value.verifier)}).toString();
         const result=await network.request("https://discord.com/api/oauth2/token","POST",body,{"content-type":"application/x-www-form-urlencoded",authorization:"Basic "+Buffer.from(options.discordClientId+":"+loginSecret).toString("base64")},16384);
-        if(result.status!==200)throw new OAuthError(400,"identity_exchange_failed");const token=JSON.parse(result.bodyText);
+        if(result.status!==200) {
+          callbackFailure=result.status===400?"oauth_callback_token_http_bad_request":result.status===401?"oauth_callback_token_http_unauthorized"
+            :result.status===403?"oauth_callback_token_http_forbidden":result.status>=400&&result.status<500?"oauth_callback_token_http_client_error"
+            :result.status>=500&&result.status<600?"oauth_callback_token_http_server_error":"oauth_callback_token_http_unexpected";
+          let error:unknown;
+          try {if(Buffer.byteLength(result.bodyText)<=16384)error=JSON.parse(result.bodyText)?.error;}catch{}
+          switch(error) {
+            case "invalid_client":callbackTokenError="oauth_callback_token_error_invalid_client";break;
+            case "invalid_grant":callbackTokenError="oauth_callback_token_error_invalid_grant";break;
+            case "invalid_request":callbackTokenError="oauth_callback_token_error_invalid_request";break;
+            case "unauthorized_client":callbackTokenError="oauth_callback_token_error_unauthorized_client";break;
+            case "unsupported_grant_type":callbackTokenError="oauth_callback_token_error_unsupported_grant_type";break;
+            default:callbackTokenError="oauth_callback_token_error_unknown";
+          }
+          throw new OAuthError(400,"identity_exchange_failed");
+        }
+        callbackFailure="oauth_callback_token_json";
+        const token=JSON.parse(result.bodyText);
+        callbackFailure="oauth_callback_token_shape";
         if(token.token_type?.toLowerCase()!=="bearer" || typeof token.access_token!=="string" || token.access_token.length>4096 || token.scope!=="identify")throw new OAuthError(400,"identity_exchange_failed");
+        callbackFailure="oauth_callback_identity_request";
         const identity=await network.request("https://discord.com/api/v10/users/@me","GET",undefined,{authorization:"Bearer "+token.access_token},16384);
-        if(identity.status!==200)throw new OAuthError(400,"identity_exchange_failed");const user=JSON.parse(identity.bodyText),b=config.bindings.find(x=>x.senderId===user.id);
+        callbackFailure="oauth_callback_identity_http";
+        if(identity.status!==200)throw new OAuthError(400,"identity_exchange_failed");
+        callbackFailure="oauth_callback_identity_json";
+        const user=JSON.parse(identity.bodyText);
+        callbackFailure="oauth_callback_owner_check";
+        const b=config.bindings.find(x=>x.senderId===user.id);
         if(!b || user.bot===true || b.senderId!==config.ownerUserId || !deadlineActive(deadlineFrom(b.authorizedUntil)))throw new OAuthError(403,"identity_denied");
-        const receipt=randomBytes(32).toString("base64url");store.set("login-finish",receipt,{uid:pending.value.uid,subject:subjectFor(b)},Date.now()+60000,null);setCookie(res,"__Host-dotcord-login-finish",receipt,60);
+        callbackFailure="oauth_callback_finish_store";
+        const receipt=randomBytes(32).toString("base64url");store.set("login-finish",receipt,{uid:pending.value.uid,subject:subjectFor(b)},Date.now()+60000,null);
+        callbackFailure="oauth_callback_finish_redirect";
+        setCookie(res,"__Host-dotcord-login-finish",receipt,60);
         res.writeHead(303,{location:issuer+"/interaction/"+String(pending.value.uid)+"/login","cache-control":"no-store","referrer-policy":"no-referrer"});res.end();return true;
       }
       const original=req.url;req.url=(req.url??"").slice("/oauth".length)||"/";
       await new Promise<void>((resolve,reject)=>{res.once("finish",resolve);res.once("close",resolve);try{callback(req,res);}catch(e){reject(e);}});req.url=original;return true;
-    } catch(e){log("oauth_request_denied");if(!res.headersSent)answer(res,e instanceof OAuthError?e.status:400,"<!doctype html><title>Authorization failed</title><p>Authorization failed. Return to the connection and try again.</p>");else if(!res.writableEnded)res.destroy();return true;}
+    } catch(e){log("oauth_request_denied");if(callbackFailure)log(callbackFailure);if(callbackTokenError)log(callbackTokenError);if(!res.headersSent)answer(res,e instanceof OAuthError?e.status:400,"<!doctype html><title>Authorization failed</title><p>Authorization failed. Return to the connection and try again.</p>");else if(!res.writableEnded)res.destroy();return true;}
   };
   const authenticate=async(header:string|undefined):Promise<Authenticated|undefined>=>{
     if(stopped || !header?.startsWith("Bearer ") || header.length>8192)return undefined;

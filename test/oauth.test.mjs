@@ -19,7 +19,7 @@ const OWNER="111111111111111111",BOT="222222222222222222",APP="88888888888888888
 const ORIGIN="https://dotcord.example.com",ISSUER=ORIGIN+"/oauth",RESOURCE=ORIGIN+"/mcp",REDIRECT="https://chatgpt.com/connector_platform_oauth_redirect";
 const META={"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{name:"synthetic",version:"1"},"io.modelcontextprotocol/clientCapabilities":{}};
 const SECRET="whsec_"+Buffer.alloc(32,7).toString("base64");
-async function harness(t,{continuous=false}={}) {
+async function harness(t,{continuous=false,exchange={}}={}) {
   const directory=await mkdtemp(join(tmpdir(),"dotcord-oauth-")),external=join(directory,"external");await mkdir(external,{mode:0o700});
   const input={publicOrigin:ORIGIN+"/",sourceAddress:"127.0.0.1",botUserId:BOT,applicationId:APP,ownerUserId:OWNER,ownerChannelId:CHANNEL,
     botTokenFile:join(external,"must-not-read-bot"),encryptionKeyFile:join(external,"must-not-read-live-key"),stateDirectory:join(directory,"must-not-create-live"),
@@ -33,9 +33,10 @@ async function harness(t,{continuous=false}={}) {
     if(url==="https://discord.com/api/oauth2/token") {
       assert.equal(method,"POST");assert.equal(headers["content-type"],"application/x-www-form-urlencoded");assert.match(headers.authorization,/^Basic /);
       const p=new URLSearchParams(body);assert.equal(p.get("redirect_uri"),ISSUER+"/login/discord/callback");assert.ok(p.get("code_verifier"));
+      if(exchange.token)return exchange.token();
       return {status:200,bodyText:JSON.stringify({access_token:"synthetic-upstream-token",refresh_token:"discard-me",token_type:"Bearer",scope:"identify"})};
     }
-    if(url==="https://discord.com/api/v10/users/@me") {assert.equal(headers.authorization,"Bearer synthetic-upstream-token");return {status:200,bodyText:JSON.stringify({id:OWNER,bot:false})};}
+    if(url==="https://discord.com/api/v10/users/@me") {assert.equal(headers.authorization,"Bearer synthetic-upstream-token");if(exchange.identity)return exchange.identity();return {status:200,bodyText:JSON.stringify({id:OWNER,bot:false})};}
     throw new Error("unplanned_external_call");
   },post:async(url,body,headers)=>{callbacks.push({url,body,headers});const p=JSON.parse(body);assert.equal(p.type,"verification");return {status:200,body:JSON.stringify({challenge:p.challenge})};},close:async()=>{}};
   let runtime,http;
@@ -51,14 +52,19 @@ async function harness(t,{continuous=false}={}) {
     });r.on("error",reject);r.end(body);});
   };
   const walk=async(response)=>{for(let i=0;i<10&&[302,303].includes(response.status);i++){const next=new URL(response.headers.location,ORIGIN);if(next.origin!==ORIGIN)return {...response,destination:next};response=await req(next.href);}return response;};
-  const login=async({checkConsentOrigins=false,forceLogin=false}={})=>{
-    const verifier="synthetic_pkce_verifier_012345678901234567890123456789",challenge=(await import("node:crypto")).createHash("sha256").update(verifier).digest("base64url");
+  const verifier="synthetic_pkce_verifier_012345678901234567890123456789";
+  const beginLogin=async({forceLogin=false}={})=>{
+    const challenge=(await import("node:crypto")).createHash("sha256").update(verifier).digest("base64url");
     const params=new URLSearchParams({client_id:input.oauth.clientId,response_type:"code",redirect_uri:REDIRECT,scope:"openid offline_access "+oauthScopes.join(" "),resource:RESOURCE,state:"synthetic-openai-state",code_challenge:challenge,code_challenge_method:"S256",prompt:forceLogin?"login consent":"consent"});
     let r=await walk(await req("/oauth/authorize?"+params));assert.equal(r.destination?.origin,"https://discord.com",r.text);
     assert.equal(r.destination.searchParams.get("scope"),"identify");assert.equal(r.destination.searchParams.get("code_challenge_method"),"S256");
     const ret=new URL(ISSUER+"/login/discord/callback");ret.searchParams.set("state",r.destination.searchParams.get("state"));ret.searchParams.set("code","synthetic-discord-code");ret.searchParams.set("iss","https://discord.com");
+    return ret;
+  };
+  const login=async({checkConsentOrigins=false,forceLogin=false}={})=>{
+    const ret=await beginLogin({forceLogin});
     const returned=await req(ret.href);assert.equal(returned.headers["referrer-policy"],"no-referrer");
-    r=await walk(returned);assert.equal(r.status,200,r.text);assert.match(r.text,/Authorize DotCord/);assert.equal(r.headers["referrer-policy"],"same-origin");
+    let r=await walk(returned);assert.equal(r.status,200,r.text);assert.match(r.text,/Authorize DotCord/);assert.equal(r.headers["referrer-policy"],"same-origin");
     assert.match(r.text,input.bindings[0].authorizedUntil===null?/until you revoke this connection/:/at most 24 hours/);
     assert.equal(r.headers["content-security-policy"],`default-src 'none'; form-action 'self' ${REDIRECT}; frame-ancestors 'none'; base-uri 'none'`);
     const csrf=/name="csrf" value="([^"]+)"/.exec(r.text)?.[1];assert.ok(csrf,r.text);
@@ -78,7 +84,7 @@ async function harness(t,{continuous=false}={}) {
     return {code,verifier,exchange};
   };
   const rpc=async(token,method,params={})=>req("/mcp","POST",JSON.stringify({jsonrpc:"2.0",id:1,method,params:{...params,_meta:META}}),{"content-type":"application/json",authorization:"Bearer "+token,"mcp-protocol-version":"2026-07-28","mcp-method":method,...(method==="tools/call"?{"mcp-name":params.name}:{})});
-  return {directory,input,req,login,rpc,callbacks,calls,logs,get runtime(){return runtime;},get botCalls(){return botCalls;},restart:async()=>{await http.stop();await runtime.stop();await start();},json:r=>JSON.parse(r.text)};
+  return {directory,input,req,login,beginLogin,jar,rpc,callbacks,calls,logs,get runtime(){return runtime;},get botCalls(){return botCalls;},restart:async()=>{await http.stop();await runtime.stop();await start();},json:r=>JSON.parse(r.text)};
 }
 
 test("actual maintained issuer completes PKCE login and finite refresh; auth-only, token checks and callback isolation survive restart",async t=>{
@@ -163,4 +169,124 @@ test("encrypted auth storage enforces expiry integrity, atomic consume and capac
   s.atomic(()=>{for(let i=0;i<9997;i++)s.set("capacity",String(i),{n:i},Number.MAX_SAFE_INTEGER,null);});
   assert.throws(()=>s.set("capacity","new",{n:1},Number.MAX_SAFE_INTEGER,null),/capacity/);
   const old=s.get("capacity","0");s.set("capacity","0",{n:2},Number.MAX_SAFE_INTEGER,old.etag);assert.equal(s.get("capacity","0").value.n,2);
+});
+
+const CALLBACK_CANARY="PRIVATE_callback_code_cookie_token_body_exception_CANARY";
+const FAILURE_HTML="<!doctype html><title>Authorization failed</title><p>Authorization failed. Return to the connection and try again.</p>";
+const CALLBACK_LOGS=new Set(`oauth_request_denied oauth_callback_pending_lookup oauth_callback_return_shape oauth_callback_issuer
+oauth_callback_pending_missing_or_expired oauth_callback_code_shape oauth_callback_cookie oauth_callback_consume_storage oauth_callback_consume_denied
+oauth_callback_token_request oauth_callback_token_http_bad_request oauth_callback_token_http_unauthorized oauth_callback_token_http_forbidden
+oauth_callback_token_http_client_error oauth_callback_token_http_server_error oauth_callback_token_http_unexpected
+oauth_callback_token_error_invalid_client oauth_callback_token_error_invalid_grant oauth_callback_token_error_invalid_request
+oauth_callback_token_error_unauthorized_client oauth_callback_token_error_unsupported_grant_type oauth_callback_token_error_unknown
+oauth_callback_token_json oauth_callback_token_shape oauth_callback_identity_request oauth_callback_identity_http oauth_callback_identity_json
+oauth_callback_owner_check oauth_callback_finish_store oauth_callback_finish_redirect`.split(/\s+/));
+function callbackFailure(response,logs,codes,status=400) {
+  assert.equal(response.status,status);assert.equal(response.text,FAILURE_HTML);
+  assert.equal(response.headers["referrer-policy"],"no-referrer");assert.equal(response.headers["cache-control"],"no-store");
+  assert.equal(response.headers["content-security-policy"],"default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
+  assert.deepEqual(logs,["oauth_request_denied",...codes]);
+  assert.ok(logs.every(code=>CALLBACK_LOGS.has(code)&&/^[a-z_]+$/.test(code)&&!code.includes(CALLBACK_CANARY)));
+}
+
+test("callback failure categories preserve prevalidation order and consume exactly once",async t=>{
+  const cases=[
+    {name:"lookup storage precedes method guard",phase:"oauth_callback_pending_lookup",method:"POST",lookupThrows:true},
+    {name:"method precedes missing pending",phase:"oauth_callback_return_shape",method:"POST",missing:true},
+    {name:"duplicate state",phase:"oauth_callback_return_shape",alter:url=>url.searchParams.append("state",CALLBACK_CANARY)},
+    {name:"duplicate code",phase:"oauth_callback_return_shape",alter:url=>url.searchParams.append("code",CALLBACK_CANARY)},
+    {name:"issuer precedes missing pending",phase:"oauth_callback_issuer",missing:true,alter:url=>url.searchParams.set("iss",CALLBACK_CANARY)},
+    {name:"missing pending precedes code shape",phase:"oauth_callback_pending_missing_or_expired",missing:true,alter:url=>url.searchParams.set("code","invalid/"+CALLBACK_CANARY)},
+    {name:"expired pending",phase:"oauth_callback_pending_missing_or_expired",expired:true},
+    {name:"code shape precedes signed cookie",phase:"oauth_callback_code_shape",badCookie:true,alter:url=>url.searchParams.set("code","invalid/"+CALLBACK_CANARY)},
+    {name:"signed cookie precedes consume",phase:"oauth_callback_cookie",badCookie:true},
+    {name:"consume denied",phase:"oauth_callback_consume_denied",consumeDenied:true},
+    {name:"consume storage",phase:"oauth_callback_consume_storage",consumeThrows:true}
+  ];
+  for(const item of cases)await t.test(item.name,async child=>{
+    const f=await harness(child),url=await f.beginLogin(),state=url.searchParams.get("state"),store=f.runtime.oauth.store;
+    if(item.missing)store.delete("login",state);
+    if(item.expired)store.set("login",state,store.get("login",state).value,Date.now()-1);
+    item.alter?.(url);
+    const trace=[],get=store.get.bind(store),consume=store.consume.bind(store);
+    child.mock.method(store,"get",(ns,...args)=>{if(ns==="login"){trace.push("lookup");if(item.lookupThrows)throw new Error(CALLBACK_CANARY);}return get(ns,...args);});
+    child.mock.method(store,"consume",(ns,...args)=>{if(ns==="login"){trace.push("consume");if(item.consumeThrows)throw new Error(CALLBACK_CANARY);if(item.consumeDenied)return false;}return consume(ns,...args);});
+    const response=await f.req(url.href,item.method??"GET",undefined,item.badCookie?{cookie:"__Host-dotcord-login="+CALLBACK_CANARY}:{});
+    callbackFailure(response,f.logs,[item.phase]);assert.equal(f.calls.length,0);assert.equal(f.botCalls,0);
+    assert.deepEqual(trace,item.consumeDenied||item.consumeThrows?["lookup","consume"]:["lookup"]);
+    assert.equal(f.runtime.oauth.grantFor("owner"),undefined);
+  });
+});
+
+test("callback failure categories separate exchange, JSON, owner and finish storage without audit writes",async t=>{
+  const fail=()=>{throw new Error(CALLBACK_CANARY);};
+  const cases=[
+    {name:"token request",phase:"oauth_callback_token_request",exchange:{token:fail},requests:1},
+    {name:"token JSON",phase:"oauth_callback_token_json",exchange:{token:()=>({status:200,bodyText:CALLBACK_CANARY})},requests:1},
+    {name:"token shape",phase:"oauth_callback_token_shape",exchange:{token:()=>({status:200,bodyText:JSON.stringify({access_token:CALLBACK_CANARY,token_type:"Bearer",scope:"unexpected"})})},requests:1},
+    {name:"identity request",phase:"oauth_callback_identity_request",exchange:{identity:fail},requests:2},
+    {name:"identity HTTP",phase:"oauth_callback_identity_http",exchange:{identity:()=>({status:401,bodyText:CALLBACK_CANARY})},requests:2},
+    {name:"identity JSON",phase:"oauth_callback_identity_json",exchange:{identity:()=>({status:200,bodyText:CALLBACK_CANARY})},requests:2},
+    {name:"owner mismatch",phase:"oauth_callback_owner_check",exchange:{identity:()=>({status:200,bodyText:JSON.stringify({id:CALLBACK_CANARY,bot:false})})},requests:2,status:403},
+    {name:"null identity retains generic400",phase:"oauth_callback_owner_check",exchange:{identity:()=>({status:200,bodyText:"null"})},requests:2},
+    {name:"owner expired",phase:"oauth_callback_owner_check",expiredOwner:true,requests:2,status:403},
+    {name:"finish storage",phase:"oauth_callback_finish_store",finishThrows:true,requests:2}
+  ];
+  for(const item of cases)await t.test(item.name,async child=>{
+    const f=await harness(child,{exchange:item.exchange}),url=await f.beginLogin(),store=f.runtime.oauth.store;
+    if(item.expiredOwner)f.runtime.config.bindings[0].authorizedUntil=new Date(Date.now()-1).toISOString();
+    let consumes=0;const consume=store.consume.bind(store),set=store.set.bind(store),audits=[];
+    child.mock.method(store,"consume",(ns,...args)=>{if(ns==="login")consumes++;return consume(ns,...args);});
+    child.mock.method(store,"set",(ns,...args)=>{if(ns==="login-finish"&&item.finishThrows)throw new Error(CALLBACK_CANARY);return set(ns,...args);});
+    child.mock.method(store,"audit",code=>audits.push(code));
+    const response=await f.req(url.href);callbackFailure(response,f.logs,[item.phase],item.status??400);
+    assert.equal(consumes,1);assert.equal(f.calls.length,item.requests);assert.equal(f.botCalls,0);assert.deepEqual(audits,[]);
+    assert.equal(f.runtime.oauth.grantFor("owner"),undefined);
+  });
+});
+
+test("callback failure categories expose only fixed HTTP buckets and strict OAuth error enums",async t=>{
+  const cases=[
+    [400,"invalid_request","oauth_callback_token_http_bad_request","oauth_callback_token_error_invalid_request"],
+    [401,"invalid_client","oauth_callback_token_http_unauthorized","oauth_callback_token_error_invalid_client"],
+    [403,"unauthorized_client","oauth_callback_token_http_forbidden","oauth_callback_token_error_unauthorized_client"],
+    [429,"invalid_grant","oauth_callback_token_http_client_error","oauth_callback_token_error_invalid_grant"],
+    [503,"unsupported_grant_type","oauth_callback_token_http_server_error","oauth_callback_token_error_unsupported_grant_type"],
+    [302,CALLBACK_CANARY,"oauth_callback_token_http_unexpected","oauth_callback_token_error_unknown"],
+    [400,"malformed","oauth_callback_token_http_bad_request","oauth_callback_token_error_unknown"],
+    [401,"oversized","oauth_callback_token_http_unauthorized","oauth_callback_token_error_unknown"],
+    [400,"toString","oauth_callback_token_http_bad_request","oauth_callback_token_error_unknown"]
+  ];
+  for(const[status,error,bucket,label]of cases)await t.test(`${status} ${error===CALLBACK_CANARY?"private canary":error}`,async child=>{
+    const bodyText=error==="malformed"?CALLBACK_CANARY:JSON.stringify({error:error==="oversized"?"invalid_client":error,error_description:CALLBACK_CANARY,padding:error==="oversized"?CALLBACK_CANARY.repeat(1024):CALLBACK_CANARY});
+    const f=await harness(child,{exchange:{token:()=>({status,bodyText})}}),url=await f.beginLogin();
+    const response=await f.req(url.href);callbackFailure(response,f.logs,[bucket,label]);assert.equal(f.calls.length,1);assert.equal(f.botCalls,0);
+  });
+});
+
+test("callback failure labels leave successful callback TTLs, stores and later request logs unchanged",async t=>{
+  const f=await harness(t),url=await f.beginLogin(),store=f.runtime.oauth.store,state=url.searchParams.get("state"),expiry=store.get("login",state).expires;
+  const writes=[],audits=[],set=store.set.bind(store),consume=store.consume.bind(store);let consumes=0;
+  t.mock.method(store,"set",(ns,...args)=>{writes.push(ns);return set(ns,...args);});
+  t.mock.method(store,"consume",(ns,...args)=>{if(ns==="login")consumes++;return consume(ns,...args);});
+  t.mock.method(store,"audit",code=>audits.push(code));
+  const before=Date.now(),response=await f.req(url.href),after=Date.now();
+  assert.equal(response.status,303);assert.match(response.headers.location,new RegExp("^"+ISSUER+"/interaction/[A-Za-z0-9_-]+/login$"));
+  assert.equal(consumes,1);assert.deepEqual([...new Set(writes)],["login","login-finish"]);assert.deepEqual(audits,[]);assert.deepEqual(f.logs,[]);
+  assert.equal(store.get("login",state).expires,expiry);assert.ok(store.get("login",state).value.consumed);
+  const receipt=f.jar.get("__Host-dotcord-login-finish").value.split(".")[0],finish=store.get("login-finish",receipt);
+  assert.ok(finish.expires>=before+60000&&finish.expires<=after+60000);
+  assert.match(response.headers["set-cookie"][0],/; Secure; HttpOnly; SameSite=Lax; Max-Age=60$/);
+  assert.equal(f.calls.length,2);assert.equal(f.botCalls,0);assert.equal(f.runtime.oauth.grantFor("owner"),undefined);
+  const denied=await f.req("/oauth/interaction/synthetic_missing");callbackFailure(denied,f.logs,[]);
+});
+
+test("callback failure categories distinguish redirect failure after the unchanged finish store",async t=>{
+  const f=await harness(t),url=await f.beginLogin();
+  const req={url:url.pathname+url.search,method:"GET",headers:{cookie:[...f.jar].map(([name,c])=>`${name}=${c.value}`).join("; ")}};
+  const res={headersSent:false,writableEnded:false,headers:{},setHeader(name,value){this.headers[name]=value;},
+    writeHead(status,headers){if(status===303)throw new Error(CALLBACK_CANARY);this.status=status;Object.assign(this.headers,headers);this.headersSent=true;},
+    end(text){this.text=text;this.writableEnded=true;}};
+  assert.equal(await f.runtime.oauth.handle(req,res),true);callbackFailure(res,f.logs,["oauth_callback_finish_redirect"]);
+  assert.equal(f.calls.length,2);assert.ok(res.headers["set-cookie"]);assert.equal(f.runtime.oauth.grantFor("owner"),undefined);
 });
